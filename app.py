@@ -23,11 +23,8 @@ def normalize_symbol(raw: str) -> str:
     if not raw or not isinstance(raw, str):
         return "UNKNOWN"
     s = raw.upper().strip()
-    # Strip separators like EUR/USD, EUR-USD, EUR_USD
     s = re.sub(r"[/\-_\s]", "", s)
-    # Strip common broker suffixes (.pro, .raw, .ecn, .c, .i, _i, etc.)
     s = re.sub(r"\.(PRO|RAW|ECN|STD|MINI|MICRO|CENT|A|B|C|I|M|S|Z)$", "", s)
-    # Map common gold/silver/index aliases
     aliases = {
         "GOLD": "XAUUSD",
         "SILVER": "XAGUSD",
@@ -39,25 +36,26 @@ def normalize_symbol(raw: str) -> str:
     for key, val in aliases.items():
         if s.startswith(key):
             return val
-    # If it starts with a standard 6-letter FX/metal pair + trailing broker letter (e.g. EURUSDm, XAUUSDc)
     match = re.match(r"^([A-Z]{6})([A-Z0-9]*)$", s)
     if match:
         base, suffix = match.groups()
-        # Only strip short broker suffixes like m, c, i, r, pro, raw, ecn, micro
         if suffix in {"", "M", "C", "I", "R", "S", "Z", "PRO", "RAW", "ECN", "STD", "MINI", "MICRO", "CENT"}:
             return base
     return s
 
 
-# --- Sidebar Controls ---
-st.sidebar.title("⚙️ Risk & Filter Settings")
-starting_balance = st.sidebar.number_input("Account Balance ($)", min_value=1.0, value=1000.0, step=100.0)
-bad_month_pct = st.sidebar.number_input("Bad Month Alert (%)", max_value=-0.1, value=-7.0, step=0.5)
-bad_month_amount = starting_balance * (bad_month_pct / 100.0)
-st.sidebar.caption(f"Trigger threshold: **${bad_month_amount:,.2f}** / month")
-
-if st.sidebar.button("🔄 Refresh Data"):
-    st.cache_data.clear()
+def build_account_tag(row: pd.Series) -> str:
+    label = row.get("account_label")
+    if pd.notna(label) and str(label).strip():
+        return str(label).strip()
+    acc = row.get("account")
+    srv = row.get("server")
+    if pd.notna(acc):
+        acc_str = str(int(acc)) if str(acc).replace(".0", "").isdigit() else str(acc)
+        if pd.notna(srv) and str(srv).strip():
+            return f"{acc_str} ({str(srv).strip()})"
+        return acc_str
+    return "Unknown Account"
 
 
 # --- Load Trades from Supabase ---
@@ -66,6 +64,10 @@ def load_trades():
     res = supabase.table("trades").select("*").order("id", desc=True).execute()
     return pd.DataFrame(res.data)
 
+
+st.sidebar.title("⚙️ Risk & Filter Settings")
+if st.sidebar.button("🔄 Refresh Data"):
+    st.cache_data.clear()
 
 df = load_trades()
 st.title("📊 THE H4 EYER — Performance, Seasonality & Best Pairs")
@@ -78,6 +80,14 @@ if df.empty:
 df["profit"] = pd.to_numeric(df.get("profit", 0), errors="coerce").fillna(0.0)
 df["raw_symbol"] = df.get("symbol", "UNKNOWN").astype(str)
 df["clean_symbol"] = df["raw_symbol"].apply(normalize_symbol)
+df["account_tag"] = df.apply(build_account_tag, axis=1)
+
+if "balance" in df.columns:
+    df["balance"] = pd.to_numeric(df["balance"], errors="coerce")
+if "equity" in df.columns:
+    df["equity"] = pd.to_numeric(df["equity"], errors="coerce")
+if "currency" in df.columns:
+    df["currency"] = df["currency"].fillna("").astype(str).str.strip()
 
 date_col = next(
     (c for c in ["close_time", "open_time", "created_at"] if c in df.columns and df[c].notna().any()),
@@ -90,10 +100,47 @@ df["year"] = df["dt"].dt.year
 df["month_num"] = df["dt"].dt.month
 df["is_win"] = df["profit"] > 0
 
+# --- Account Filter ---
+accounts = sorted(df["account_tag"].unique().tolist())
+selected_account = st.sidebar.selectbox("MT4 Account", options=["All Accounts"] + accounts, index=0)
+account_df = df.copy() if selected_account == "All Accounts" else df[df["account_tag"] == selected_account].copy()
+
+if account_df.empty:
+    st.warning(f"No trades found for **{selected_account}**.")
+    st.stop()
+
+# --- Auto-Detect Latest Balance, Equity & Currency ---
+detected_balance = 1000.0
+detected_equity = None
+currency_label = "$"
+
+if "balance" in account_df.columns and account_df["balance"].notna().any():
+    detected_balance = float(account_df.loc[account_df["balance"].notna(), "balance"].iloc[0])
+if "equity" in account_df.columns and account_df["equity"].notna().any():
+    detected_equity = float(account_df.loc[account_df["equity"].notna(), "equity"].iloc[0])
+if "currency" in account_df.columns:
+    non_empty_curr = account_df.loc[account_df["currency"] != "", "currency"]
+    if not non_empty_curr.empty:
+        curr_code = non_empty_curr.iloc[0]
+        currency_label = "$" if curr_code.upper() == "USD" else f"{curr_code} "
+
+starting_balance = st.sidebar.number_input(
+    f"Account Balance ({currency_label.strip() or 'USD'})",
+    min_value=1.0,
+    value=max(1.0, detected_balance),
+    step=100.0,
+)
+if detected_equity is not None:
+    st.sidebar.caption(f"Latest EA Equity: **{currency_label}{detected_equity:,.2f}**")
+
+bad_month_pct = st.sidebar.number_input("Bad Month Alert (%)", max_value=-0.1, value=-7.0, step=0.5)
+bad_month_amount = starting_balance * (bad_month_pct / 100.0)
+st.sidebar.caption(f"Trigger threshold: **{currency_label}{bad_month_amount:,.2f}** / month")
+
 # --- Per-Symbol Scope Toggle ---
-symbols = sorted(df["clean_symbol"].unique().tolist())
+symbols = sorted(account_df["clean_symbol"].unique().tolist())
 selected_scope = st.sidebar.selectbox("Seasonality Scope", options=["All Symbols (Portfolio)"] + symbols, index=0)
-scoped_df = df.copy() if selected_scope == "All Symbols (Portfolio)" else df[df["clean_symbol"] == selected_scope].copy()
+scoped_df = account_df.copy() if selected_scope == "All Symbols (Portfolio)" else account_df[account_df["clean_symbol"] == selected_scope].copy()
 
 if scoped_df.empty:
     st.warning(f"No trades found for **{selected_scope}**.")
@@ -119,23 +166,26 @@ cur_pct = float(cur_row["return_pct"].iloc[0]) if not cur_row.empty else 0.0
 
 if cur_pct <= bad_month_pct:
     st.error(
-        f"🚨 **BAD MONTH ALERT ({current_month_str} — {selected_scope})**: "
-        f"**{cur_pct:.2f}%** (${cur_pnl:,.2f}) breaches your **{bad_month_pct:.1f}%** limit."
+        f"🚨 **BAD MONTH ALERT ({current_month_str} — {selected_account} / {selected_scope})**: "
+        f"**{cur_pct:.2f}%** ({currency_label}{cur_pnl:,.2f}) breaches your **{bad_month_pct:.1f}%** limit."
     )
 elif cur_pct <= bad_month_pct * 0.7:
     st.warning(
-        f"⚠️ **Approaching Limit ({current_month_str} — {selected_scope})**: "
-        f"**{cur_pct:.2f}%** (${cur_pnl:,.2f}) — close to **{bad_month_pct:.1f}%**."
+        f"⚠️ **Approaching Limit ({current_month_str} — {selected_account} / {selected_scope})**: "
+        f"**{cur_pct:.2f}%** ({currency_label}{cur_pnl:,.2f}) — close to **{bad_month_pct:.1f}%**."
     )
 else:
-    st.success(f"✅ **{current_month_str} ({selected_scope})**: {cur_pct:.2f}% (${cur_pnl:,.2f}) — within risk limits.")
+    st.success(
+        f"✅ **{current_month_str} ({selected_account} / {selected_scope})**: "
+        f"{cur_pct:.2f}% ({currency_label}{cur_pnl:,.2f}) — within risk limits."
+    )
 
 # --- Top KPIs ---
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("Total Net P&L", f"${scoped_df['profit'].sum():,.2f}")
-c2.metric("This Month", f"{cur_pct:.2f}%", f"${cur_pnl:,.2f}")
+c1.metric("Total Net P&L", f"{currency_label}{scoped_df['profit'].sum():,.2f}")
+c2.metric("This Month", f"{cur_pct:.2f}%", f"{currency_label}{cur_pnl:,.2f}")
 c3.metric("Win Rate", f"{scoped_df['is_win'].mean() * 100:.1f}%", f"{len(scoped_df)} trades")
-c4.metric("Bad Months (≤ -7%)", str(int((monthly["return_pct"] <= bad_month_pct).sum())))
+c4.metric(f"Bad Months (≤ {bad_month_pct:.1f}%)", str(int((monthly["return_pct"] <= bad_month_pct).sum())))
 
 # --- BEST PAIRS FOR THIS / SELECTED MONTH ---
 st.subheader("🏆 Which Pair Is Better for You in a Given Month?")
@@ -146,7 +196,7 @@ pick_month = st.selectbox(
     format_func=lambda m: calendar.month_name[m],
 )
 
-month_trades = df[df["month_num"] == pick_month]
+month_trades = account_df[account_df["month_num"] == pick_month]
 if month_trades.empty:
     st.info(f"No historical trades recorded in **{calendar.month_name[pick_month]}** yet.")
 else:
@@ -241,5 +291,11 @@ st.dataframe(monthly.sort_values("month", ascending=False), width="stretch", hid
 
 # --- Raw Trade Journal ---
 st.subheader("🧾 Trade Journal (Normalized Symbols)")
-cols = [c for c in ["ticket", "raw_symbol", "clean_symbol", "order_type", "lots", "open_price", "close_price", "profit", "month"] if c in scoped_df.columns]
+cols = [
+    c for c in [
+        "account_tag", "ticket", "raw_symbol", "clean_symbol", "order_type",
+        "lots", "open_price", "close_price", "profit", "balance", "equity", "currency", "month"
+    ]
+    if c in scoped_df.columns
+]
 st.dataframe(scoped_df[cols], width="stretch", hide_index=True)
