@@ -1,6 +1,7 @@
 import calendar
 import os
 import re
+import altair as alt
 import pandas as pd
 import streamlit as st
 from supabase import create_client
@@ -58,11 +59,39 @@ def build_account_tag(row: pd.Series) -> str:
     return "Unknown Account"
 
 
-# --- Load Trades from Supabase ---
+# --- Load Trades from Supabase (Paginated + Hygiene) ---
 @st.cache_data(ttl=30)
 def load_trades():
-    res = supabase.table("trades").select("*").order("id", desc=True).execute()
-    return pd.DataFrame(res.data)
+    rows = []
+    page_size = 1000
+    start = 0
+    while True:
+        res = (
+            supabase.table("trades")
+            .select("*")
+            .order("id", desc=True)
+            .range(start, start + page_size - 1)
+            .execute()
+        )
+        batch = res.data or []
+        rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        start += page_size
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+
+    if "ticket" in df.columns:
+        tickets = pd.to_numeric(df["ticket"], errors="coerce")
+        df = df[tickets.fillna(-1) != 0]
+    if "status" in df.columns:
+        df = df[~df["status"].astype(str).str.upper().eq("TEST")]
+    if "order_type" in df.columns:
+        df = df[~df["order_type"].astype(str).str.upper().eq("TEST")]
+
+    return df.reset_index(drop=True)
 
 
 st.sidebar.title("⚙️ Risk & Filter Settings")
@@ -228,7 +257,7 @@ else:
             f"**Weakest in {calendar.month_name[pick_month]}:** {worst_row['clean_symbol']} "
             f"({worst_row['return_%']:.2f}%, {worst_row['win_rate_%']:.1f}% WR)"
         )
-    st.dataframe(pair_month, width="stretch", hide_index=True)
+    st.dataframe(pair_month, use_container_width=True, hide_index=True)
 
 # --- Seasonal (Cross-Year) Forecast for Next 12 Months ---
 monthly_year = (
@@ -282,12 +311,35 @@ for offset in range(12):
         })
 
 st.subheader(f"🔮 Next 12 Months Forecast — {selected_scope}")
-st.dataframe(pd.DataFrame(forecast_rows), width="stretch", hide_index=True)
+st.dataframe(pd.DataFrame(forecast_rows), use_container_width=True, hide_index=True)
 
 # --- Monthly Chart & Table ---
-st.subheader("📅 Monthly Return % History")
-st.bar_chart(monthly.set_index("month")["return_pct"])
-st.dataframe(monthly.sort_values("month", ascending=False), width="stretch", hide_index=True)
+st.subheader("📅 Monthly History")
+metric_mode = st.radio("Chart Metric", ["Return (%)", "Net P&L ($)"], horizontal=True)
+y_col = "return_pct" if metric_mode == "Return (%)" else "net_pnl"
+y_title = "Return (%)" if metric_mode == "Return (%)" else f"Net P&L ({currency_label.strip() or 'USD'})"
+
+y_min = min(0.0, float(monthly[y_col].min()))
+y_max = max(0.0, float(monthly[y_col].max()))
+pad = max(1.0, (y_max - y_min) * 0.15)
+
+chart = (
+    alt.Chart(monthly)
+    .mark_bar()
+    .encode(
+        x=alt.X("month:N", sort=None, title="Month"),
+        y=alt.Y(f"{y_col}:Q", title=y_title, scale=alt.Scale(domain=[y_min - pad, y_max + pad])),
+        color=alt.condition(
+            f"datum.{y_col} >= 0",
+            alt.value("#22c55e"),
+            alt.value("#ef4444"),
+        ),
+        tooltip=["month", "trades", "win_rate", "return_pct", "net_pnl", "status"],
+    )
+    .properties(height=320)
+)
+st.altair_chart(chart, use_container_width=True)
+st.dataframe(monthly.sort_values("month", ascending=False), use_container_width=True, hide_index=True)
 
 # --- Raw Trade Journal ---
 st.subheader("🧾 Trade Journal (Normalized Symbols)")
@@ -298,4 +350,4 @@ cols = [
     ]
     if c in scoped_df.columns
 ]
-st.dataframe(scoped_df[cols], width="stretch", hide_index=True)
+st.dataframe(scoped_df[cols], use_container_width=True, hide_index=True)
