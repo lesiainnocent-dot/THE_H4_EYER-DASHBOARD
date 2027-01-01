@@ -8,6 +8,8 @@ from supabase import create_client
 
 st.set_page_config(page_title="THE H4 EYER — Trade Tracker", page_icon="📊", layout="wide")
 
+MAX_ACCOUNTS = 100
+
 # --- Supabase Connection ---
 SUPABASE_URL = st.secrets.get("SUPABASE_URL", os.getenv("SUPABASE_URL", ""))
 SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", os.getenv("SUPABASE_KEY", ""))
@@ -46,16 +48,30 @@ def normalize_symbol(raw: str) -> str:
 
 
 def build_account_tag(row: pd.Series) -> str:
-    label = row.get("account_label")
-    if pd.notna(label) and str(label).strip():
-        return str(label).strip()
     acc = row.get("account")
     srv = row.get("server")
-    if pd.notna(acc):
-        acc_str = str(int(acc)) if str(acc).replace(".0", "").isdigit() else str(acc)
-        if pd.notna(srv) and str(srv).strip():
-            return f"{acc_str} ({str(srv).strip()})"
-        return acc_str
+    curr = row.get("currency")
+    label = row.get("account_label")
+
+    acc_part = ""
+    if pd.notna(acc) and str(acc).strip():
+        acc_str = str(acc).strip()
+        acc_part = str(int(float(acc_str))) if re.match(r"^-?\d+(\.0+)?$", acc_str) else acc_str
+
+    srv_part = str(srv).strip() if pd.notna(srv) and str(srv).strip() else ""
+    curr_part = str(curr).strip().upper() if pd.notna(curr) and str(curr).strip() else ""
+    label_part = str(label).strip() if pd.notna(label) and str(label).strip() else ""
+
+    if acc_part:
+        base = f"{acc_part} ({srv_part})" if srv_part else acc_part
+        if curr_part:
+            base = f"{base} [{curr_part}]"
+        if label_part and label_part != acc_part:
+            return f"{label_part} — {base}"
+        return base
+
+    if label_part:
+        return f"{label_part} [{curr_part}]" if curr_part else label_part
     return "Unknown Account"
 
 
@@ -109,7 +125,6 @@ if df.empty:
 df["profit"] = pd.to_numeric(df.get("profit", 0), errors="coerce").fillna(0.0)
 df["raw_symbol"] = df.get("symbol", "UNKNOWN").astype(str)
 df["clean_symbol"] = df["raw_symbol"].apply(normalize_symbol)
-df["account_tag"] = df.apply(build_account_tag, axis=1)
 
 if "balance" in df.columns:
     df["balance"] = pd.to_numeric(df["balance"], errors="coerce")
@@ -117,6 +132,8 @@ if "equity" in df.columns:
     df["equity"] = pd.to_numeric(df["equity"], errors="coerce")
 if "currency" in df.columns:
     df["currency"] = df["currency"].fillna("").astype(str).str.strip()
+
+df["account_tag"] = df.apply(build_account_tag, axis=1)
 
 date_col = next(
     (c for c in ["close_time", "open_time", "created_at"] if c in df.columns and df[c].notna().any()),
@@ -129,10 +146,26 @@ df["year"] = df["dt"].dt.year
 df["month_num"] = df["dt"].dt.month
 df["is_win"] = df["profit"] > 0
 
-# --- Account Filter ---
-accounts = sorted(df["account_tag"].unique().tolist())
-selected_account = st.sidebar.selectbox("MT4 Account", options=["All Accounts"] + accounts, index=0)
-account_df = df.copy() if selected_account == "All Accounts" else df[df["account_tag"] == selected_account].copy()
+# --- Account Filter (Up to 100 Separate Accounts) ---
+all_accounts = sorted(df["account_tag"].dropna().unique().tolist())
+total_accounts = len(all_accounts)
+accounts = all_accounts[:MAX_ACCOUNTS]
+
+if total_accounts > MAX_ACCOUNTS:
+    st.sidebar.caption(f"Showing first {MAX_ACCOUNTS} of {total_accounts} accounts.")
+else:
+    st.sidebar.caption(f"Tracked accounts: {total_accounts}/{MAX_ACCOUNTS}")
+
+selected_account = st.sidebar.selectbox(
+    "MT4 Account",
+    options=["All Accounts"] + accounts,
+    index=0,
+)
+account_df = (
+    df.copy()
+    if selected_account == "All Accounts"
+    else df[df["account_tag"] == selected_account].copy()
+)
 
 if account_df.empty:
     st.warning(f"No trades found for **{selected_account}**.")
@@ -168,8 +201,16 @@ st.sidebar.caption(f"Trigger threshold: **{currency_label}{bad_month_amount:,.2f
 
 # --- Per-Symbol Scope Toggle ---
 symbols = sorted(account_df["clean_symbol"].unique().tolist())
-selected_scope = st.sidebar.selectbox("Seasonality Scope", options=["All Symbols (Portfolio)"] + symbols, index=0)
-scoped_df = account_df.copy() if selected_scope == "All Symbols (Portfolio)" else account_df[account_df["clean_symbol"] == selected_scope].copy()
+selected_scope = st.sidebar.selectbox(
+    "Seasonality Scope",
+    options=["All Symbols (Portfolio)"] + symbols,
+    index=0,
+)
+scoped_df = (
+    account_df.copy()
+    if selected_scope == "All Symbols (Portfolio)"
+    else account_df[account_df["clean_symbol"] == selected_scope].copy()
+)
 
 if scoped_df.empty:
     st.warning(f"No trades found for **{selected_scope}**.")
@@ -215,6 +256,41 @@ c1.metric("Total Net P&L", f"{currency_label}{scoped_df['profit'].sum():,.2f}")
 c2.metric("This Month", f"{cur_pct:.2f}%", f"{currency_label}{cur_pnl:,.2f}")
 c3.metric("Win Rate", f"{scoped_df['is_win'].mean() * 100:.1f}%", f"{len(scoped_df)} trades")
 c4.metric(f"Bad Months (≤ {bad_month_pct:.1f}%)", str(int((monthly["return_pct"] <= bad_month_pct).sum())))
+
+# --- Separate Accounts Overview (Up to 100) ---
+st.subheader(f"🏦 Accounts Breakdown (Up to {MAX_ACCOUNTS})")
+account_summary = (
+    df.sort_values("dt", ascending=False)
+    .groupby("account_tag", as_index=False)
+    .agg(
+        trades=("ticket", "count"),
+        wins=("is_win", "sum"),
+        net_pnl=("profit", "sum"),
+        latest_balance=("balance", "first"),
+        latest_equity=("equity", "first"),
+        currency=("currency", "first"),
+        last_trade=("dt", "first"),
+    )
+)
+account_summary["win_rate_%"] = (account_summary["wins"] / account_summary["trades"] * 100).round(1)
+account_summary["net_pnl"] = account_summary["net_pnl"].round(2)
+account_summary = account_summary.sort_values("net_pnl", ascending=False).head(MAX_ACCOUNTS)
+st.dataframe(
+    account_summary[
+        [
+            "account_tag",
+            "trades",
+            "win_rate_%",
+            "net_pnl",
+            "latest_balance",
+            "latest_equity",
+            "currency",
+            "last_trade",
+        ]
+    ],
+    use_container_width=True,
+    hide_index=True,
+)
 
 # --- BEST PAIRS FOR THIS / SELECTED MONTH ---
 st.subheader("🏆 Which Pair Is Better for You in a Given Month?")
