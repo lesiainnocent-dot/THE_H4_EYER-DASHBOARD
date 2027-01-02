@@ -145,6 +145,30 @@ def calc_avg_recovery_weeks(wk_pnls: pd.Series) -> float:
     return float(np.mean(recoveries)) if recoveries else np.nan
 
 
+def add_period_returns(
+    period_df: pd.DataFrame,
+    order_cols: list[str],
+    starting_balance: float,
+    pnl_col: str = "net_pnl",
+) -> pd.DataFrame:
+    """Consistent compounding period return: Net P&L / (Starting Balance + Prior Realized P&L)."""
+    if period_df.empty:
+        out = period_df.copy()
+        out["return_base"] = pd.Series(dtype=float)
+        out["return_%"] = pd.Series(dtype=float)
+        return out
+    out = period_df.sort_values(order_cols).reset_index(drop=True).copy()
+    prior_cum = out[pnl_col].cumsum().shift(1, fill_value=0.0)
+    denom = starting_balance + prior_cum
+    out["return_base"] = denom.round(2)
+    out["return_%"] = np.where(denom > 0, (out[pnl_col] / denom) * 100.0, np.nan).round(2)
+    return out
+
+
+def has_partial_close_lineage(df: pd.DataFrame) -> bool:
+    return any(col in df.columns for col in ("comment", "position_id", "root_ticket"))
+
+
 def is_cashflow_row(row: pd.Series) -> bool:
     for col in ("status", "order_type", "event", "type", "comment"):
         if col in row.index and pd.notna(row[col]):
@@ -247,34 +271,27 @@ else:
     df["currency"] = ""
 
 df["account_tag"] = df.apply(build_account_tag, axis=1)
-
-date_col = next(
-    (c for c in ["close_time", "open_time", "created_at"] if c in df.columns and df[c].notna().any()),
-    None,
-)
-df["dt"] = pd.to_datetime(df[date_col], errors="coerce", utc=True) if date_col else pd.Timestamp.utcnow()
-df["dt"] = df["dt"].fillna(pd.Timestamp.utcnow())
-df["dt_naive"] = df["dt"].dt.tz_convert(None)
-df["date_day"] = df["dt_naive"].dt.date
-df["weekday_num"] = df["dt_naive"].dt.dayofweek  # 0=Mon .. 4=Fri, 5=Sat, 6=Sun
-df["weekday_name"] = df["dt_naive"].dt.day_name()
-df["is_weekday_mf"] = df["weekday_num"].isin([0, 1, 2, 3, 4])
-
-iso_cal = df["dt_naive"].dt.isocalendar()
-df["iso_year"] = iso_cal["year"].astype(int)
-df["iso_week"] = iso_cal["week"].astype(int)
-df["week_start"] = (df["dt_naive"] - pd.to_timedelta(df["weekday_num"], unit="D")).dt.date
-df["week_end"] = (df["dt_naive"] + pd.to_timedelta(6 - df["weekday_num"], unit="D")).dt.date
-df["week_label"] = df.apply(lambda r: f"{r['iso_year']}-W{r['iso_week']:02d} ({r['week_start']}..{r['week_end']})", axis=1)
-
-df["month"] = df["dt_naive"].dt.to_period("M").astype(str)
-df["year"] = df["dt_naive"].dt.year
-df["month_num"] = df["dt_naive"].dt.month
-df["is_win"] = df["profit"] > 0
-
 df["is_cashflow"] = df.apply(is_cashflow_row, axis=1)
 df["is_open_snapshot"] = df.apply(is_open_snapshot_row, axis=1)
 df["chain_id"] = df.apply(extract_canonical_chain_id, axis=1)
+
+# Strict close_time guard (no silent fallback to open_time or created_at for closed trades)
+if "close_time" in df.columns:
+    raw_close_dt = pd.to_datetime(df["close_time"], errors="coerce", utc=True)
+    df["has_close_time"] = raw_close_dt.notna() & (~df["is_open_snapshot"])
+    df["close_dt_naive"] = raw_close_dt.dt.tz_convert(None)
+else:
+    df["has_close_time"] = False
+    df["close_dt_naive"] = pd.NaT
+
+# Filter timestamp for legacy/audit views only
+fallback_col = next((c for c in ["close_time", "open_time", "created_at"] if c in df.columns and df[c].notna().any()), None)
+df["dt_audit"] = pd.to_datetime(df[fallback_col], errors="coerce", utc=True) if fallback_col else pd.Timestamp.utcnow()
+df["dt_audit"] = df["dt_audit"].fillna(pd.Timestamp.utcnow())
+df["dt_audit_naive"] = df["dt_audit"].dt.tz_convert(None)
+df["date_day_audit"] = df["dt_audit_naive"].dt.date
+df["month"] = df["dt_audit_naive"].dt.to_period("M").astype(str)
+df["is_win"] = df["profit"] > 0
 
 # --- Account Filter ---
 all_accounts = sorted(df["account_tag"].dropna().unique().tolist())
@@ -295,8 +312,8 @@ if account_df.empty:
     st.stop()
 
 # --- Date Range Filter ---
-min_date = account_df["date_day"].min()
-max_date = account_df["date_day"].max()
+min_date = account_df["date_day_audit"].min()
+max_date = account_df["date_day_audit"].max()
 date_range = st.sidebar.date_input(
     "Date Range",
     value=(min_date, max_date),
@@ -305,7 +322,7 @@ date_range = st.sidebar.date_input(
 )
 if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
     start_d, end_d = date_range
-    account_df = account_df[(account_df["date_day"] >= start_d) & (account_df["date_day"] <= end_d)].copy()
+    account_df = account_df[(account_df["date_day_audit"] >= start_d) & (account_df["date_day_audit"] <= end_d)].copy()
 
 if account_df.empty:
     st.warning("No trades found in the selected date range.")
@@ -404,14 +421,55 @@ if enable_v2:
     v2_raw = scoped_df.copy()
     excluded_cashflows = int(v2_raw["is_cashflow"].sum())
     excluded_open_snaps = int(v2_raw["is_open_snapshot"].sum())
-    weekend_rows = int((~v2_raw["is_weekday_mf"]).sum())
+
+    missing_close_df = v2_raw[
+        (~v2_raw["is_cashflow"]) & (~v2_raw["is_open_snapshot"]) & (~v2_raw["has_close_time"])
+    ].copy()
+    if not missing_close_df.empty:
+        st.warning(
+            f"⏱️ **Missing `close_time` Excluded from Closed Performance:** "
+            f"{len(missing_close_df)} record(s) (P&L: {currency_label}{missing_close_df['profit'].sum():,.2f}) "
+            f"were flagged separately instead of falling back to `open_time` or `created_at`."
+        )
+        with st.expander("Inspect Records Missing `close_time`"):
+            st.dataframe(missing_close_df, use_container_width=True, hide_index=True)
 
     if strict_cashflow:
-        v2_clean = v2_raw[~v2_raw["is_cashflow"] & ~v2_raw["is_open_snapshot"]].copy()
+        v2_clean = v2_raw[(~v2_raw["is_cashflow"]) & (~v2_raw["is_open_snapshot"]) & v2_raw["has_close_time"]].copy()
     else:
-        v2_clean = v2_raw.copy()
+        v2_clean = v2_raw[v2_raw["has_close_time"]].copy()
 
-    if partial_recon and not v2_clean.empty and {"open_time", "close_time"}.issubset(v2_clean.columns):
+    lineage_available = has_partial_close_lineage(v2_clean) and ("comment" in v2_clean.columns)
+    partial_recon_active = bool(partial_recon and lineage_available and {"open_time", "close_time"}.issubset(v2_clean.columns))
+
+    if not lineage_available:
+        st.info(
+            "ℹ️ **Partial-Close Reconciliation: UNVERIFIED** — `public.trades` has no `comment` or lineage column; "
+            "partial-close adjustment is `$0.00` and rows are not merged."
+        )
+
+    if not v2_clean.empty:
+        v2_clean["dt_naive"] = v2_clean["close_dt_naive"]
+        v2_clean["date_day"] = v2_clean["dt_naive"].dt.date
+        v2_clean["weekday_num"] = v2_clean["dt_naive"].dt.dayofweek
+        v2_clean["weekday_name"] = v2_clean["dt_naive"].dt.day_name()
+        v2_clean["is_weekday_mf"] = v2_clean["weekday_num"].isin([0, 1, 2, 3, 4])
+
+        iso_cal = v2_clean["dt_naive"].dt.isocalendar()
+        v2_clean["iso_year"] = iso_cal["year"].astype(int)
+        v2_clean["iso_week"] = iso_cal["week"].astype(int)
+        v2_clean["week_start"] = (v2_clean["dt_naive"] - pd.to_timedelta(v2_clean["weekday_num"], unit="D")).dt.date
+        v2_clean["week_end"] = (v2_clean["dt_naive"] + pd.to_timedelta(6 - v2_clean["weekday_num"], unit="D")).dt.date
+        v2_clean["week_label"] = v2_clean.apply(
+            lambda r: f"{r['iso_year']}-W{r['iso_week']:02d} ({r['week_start']}..{r['week_end']})", axis=1
+        )
+        v2_clean["month"] = v2_clean["dt_naive"].dt.to_period("M").astype(str)
+        v2_clean["year"] = v2_clean["dt_naive"].dt.year
+        v2_clean["month_num"] = v2_clean["dt_naive"].dt.month
+
+    weekend_rows = int((~v2_clean["is_weekday_mf"]).sum()) if not v2_clean.empty else 0
+
+    if partial_recon_active and not v2_clean.empty:
         v2_trades = (
             v2_clean.sort_values("dt_naive")
             .groupby("chain_id", as_index=False)
@@ -441,13 +499,12 @@ if enable_v2:
         v2_trades["is_win"] = v2_trades["profit"] > 0
     else:
         v2_trades = v2_clean.copy()
-        v2_trades["legs"] = 1
+        if not v2_trades.empty:
+            v2_trades["legs"] = 1
 
-    # Multi-currency guard
-    distinct_currencies = sorted([c for c in v2_trades["currency"].unique() if c]) if "currency" in v2_trades.columns else []
+    distinct_currencies = sorted([c for c in v2_trades["currency"].unique() if c]) if (not v2_trades.empty and "currency" in v2_trades.columns) else []
     multi_ccy_mixed = (selected_account == "All Accounts") and (len(distinct_currencies) > 1) and (not enable_fx_rollup)
 
-    # Aggregations
     overall_pnl = float(v2_trades["profit"].sum()) if not v2_trades.empty else 0.0
     overall_cnt = int(len(v2_trades))
 
@@ -491,15 +548,21 @@ if enable_v2:
         else pd.DataFrame()
     )
 
-    # Top V2 KPIs
+    # Consistent compounding period-specific returns across Daily, Weekly, and Monthly
+    daily_grp = add_period_returns(daily_grp, ["date_day"], starting_balance)
+    weekly_grp = add_period_returns(weekly_grp, ["iso_year", "iso_week"], starting_balance)
+    monthly_v2_grp = add_period_returns(monthly_v2_grp, ["month"], starting_balance)
+
     v1, v2, v3, v4, v5 = st.columns(5)
     v1.metric("V2 Net P&L", f"{currency_label}{overall_pnl:,.2f}")
     v2.metric("This Month", f"{cur_pct:.2f}%", f"{currency_label}{cur_pnl:,.2f}")
     v3.metric("Win Rate", f"{v2_trades['is_win'].mean() * 100:.1f}%" if not v2_trades.empty else "N/A", f"{overall_cnt} trades")
-    v4.metric("Profit Factor", calc_profit_factor(v2_trades["profit"]))
-    v5.metric("Max Closed DD", f"{currency_label}{calc_max_drawdown(v2_trades.sort_values('dt_naive')['profit']):,.2f}" if not v2_trades.empty else f"{currency_label}0.00")
+    v4.metric("Profit Factor", calc_profit_factor(v2_trades["profit"]) if not v2_trades.empty else "0.00")
+    v5.metric(
+        "Max Closed DD",
+        f"{currency_label}{calc_max_drawdown(v2_trades.sort_values('dt_naive')['profit']):,.2f}" if not v2_trades.empty else f"{currency_label}0.00",
+    )
 
-    # Reconciliation Verification Banner
     daily_pnl_sum = float(daily_grp["net_pnl"].sum()) if not daily_grp.empty else 0.0
     weekly_pnl_sum = float(weekly_grp["net_pnl"].sum()) if not weekly_grp.empty else 0.0
     monthly_pnl_sum = float(monthly_v2_grp["net_pnl"].sum()) if not monthly_v2_grp.empty else 0.0
@@ -518,8 +581,9 @@ if enable_v2:
     if recon_ok:
         st.success(
             f"✅ **Reconciliation VERIFIED:** Overall, Daily, ISO Weekly, and Monthly P&L reconcile "
-            f"({currency_label}{overall_pnl:,.2f} across {overall_cnt} canonical records | "
-            f"excluded cashflows: {excluded_cashflows}, open snapshots: {excluded_open_snaps}, weekend rows: {weekend_rows})."
+            f"({currency_label}{overall_pnl:,.2f} across {overall_cnt} records | "
+            f"excluded cashflows: {excluded_cashflows}, open snapshots: {excluded_open_snaps}, "
+            f"missing close_time: {len(missing_close_df)}, weekend rows: {weekend_rows})."
         )
     else:
         st.error(
@@ -534,7 +598,8 @@ if enable_v2:
             f"with `ENABLE_FX_ROLLUP` OFF. Filter to an individual account for currency-pure returns."
         )
 
-    # Primary V2 Tabs
+    st.caption("Period Return % = Period Net P&L / (Starting Balance + Prior Realized P&L) across Daily, ISO Weekly, and Monthly reporting.")
+
     tab_daily, tab_weekly, tab_monthly, tab_pairs, tab_patterns, tab_behavior, tab_consistency, tab_forecast = st.tabs([
         "Daily (Mon–Fri)",
         "Weekly (ISO)",
@@ -546,16 +611,16 @@ if enable_v2:
         "12-Month Forecast",
     ])
 
-    # --- 1. Daily Performance (Monday–Friday ONLY) ---
     with tab_daily:
         st.subheader("Daily Performance Analysis (Monday–Friday Only)")
-        mf_df = v2_trades[v2_trades["is_weekday_mf"]].copy()
+        mf_df = v2_trades[v2_trades["is_weekday_mf"]].copy() if not v2_trades.empty else pd.DataFrame()
         if weekend_rows > 0:
             st.caption(f"Excluded {weekend_rows} Saturday/Sunday record(s) from weekday rankings, consistency scores, and averages.")
 
         if mf_df.empty:
-            st.info("No Monday–Friday trades in the selected filter.")
+            st.info("No Monday–Friday closed trades with valid `close_time` in the selected filter.")
         else:
+            daily_ret_map = dict(zip(daily_grp["date_day"], daily_grp["return_%"]))
             mf_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
             day_rows = []
             for d_name in mf_order:
@@ -563,7 +628,9 @@ if enable_v2:
                 cnt = int(len(sub))
                 net = float(sub["profit"].sum()) if cnt else 0.0
                 avg_pnl = float(sub["profit"].mean()) if cnt else np.nan
-                ret_pct = (net / starting_balance * 100.0) if starting_balance > 0 else np.nan
+                d_rets = [daily_ret_map.get(d, np.nan) for d in sub["date_day"].unique()]
+                d_rets_clean = [x for x in d_rets if pd.notna(x)]
+                ret_pct = float(np.mean(d_rets_clean)) if d_rets_clean else np.nan
                 wr = float(sub["is_win"].mean() * 100.0) if cnt else np.nan
                 pf = calc_profit_factor(sub["profit"]) if cnt else "N/A"
                 avg_w = float(sub.loc[sub["profit"] > 0, "profit"].mean()) if (sub["profit"] > 0).any() else np.nan
@@ -589,7 +656,7 @@ if enable_v2:
                     "weekday": d_name,
                     "net_pnl": round(net, 2),
                     "avg_pnl": round(avg_pnl, 2) if pd.notna(avg_pnl) else np.nan,
-                    "return_%": round(ret_pct, 2) if pd.notna(ret_pct) else np.nan,
+                    "avg_period_return_%": round(ret_pct, 2) if pd.notna(ret_pct) else np.nan,
                     "trades": cnt,
                     "win_rate_%": round(wr, 1) if pd.notna(wr) else np.nan,
                     "profit_factor": pf,
@@ -620,25 +687,9 @@ if enable_v2:
 
             st.dataframe(day_table, use_container_width=True, hide_index=True)
 
-            st.markdown("#### Inspect Individual Date & Year-over-Year Weekday Comparison")
-            avail_dates = sorted(mf_df["date_day"].unique().tolist(), reverse=True)
-            pick_date = st.selectbox("Select trading date (Mon–Fri)", options=avail_dates)
-            day_detail = mf_df[mf_df["date_day"] == pick_date]
-            st.write(f"**{pick_date} ({day_detail['weekday_name'].iloc[0]}):** {len(day_detail)} trades | Net P&L: {currency_label}{day_detail['profit'].sum():,.2f}")
-            st.dataframe(
-                day_detail[[c for c in ["account_tag", "clean_symbol", "order_type", "lots", "profit", "dt_naive"] if c in day_detail.columns]],
-                use_container_width=True,
-                hide_index=True,
-            )
+            st.markdown("#### Daily Period Return Ledger (Compounding Base)")
+            st.dataframe(daily_grp.sort_values("date_day", ascending=False), use_container_width=True, hide_index=True)
 
-            yoy_day = (
-                mf_df.groupby(["year", "weekday_name"], as_index=False)
-                .agg(trades=("profit", "count"), net_pnl=("profit", "sum"), wins=("is_win", "sum"))
-            )
-            yoy_day["win_rate_%"] = (yoy_day["wins"] / yoy_day["trades"].clip(lower=1) * 100).round(1)
-            st.dataframe(yoy_day.sort_values(["year", "weekday_name"]), use_container_width=True, hide_index=True)
-
-    # --- 2. Weekly Performance (ISO Mon–Sun) ---
     with tab_weekly:
         st.subheader("Weekly Performance Analysis (ISO Monday–Sunday)")
         if weekly_grp.empty:
@@ -646,7 +697,6 @@ if enable_v2:
         else:
             w_df = weekly_grp.copy()
             w_df["win_rate_%"] = (w_df["wins"] / w_df["trades"].clip(lower=1) * 100).round(1)
-            w_df["return_%"] = (w_df["net_pnl"] / starting_balance * 100).round(2)
             w_df["profit_factor"] = w_df.apply(
                 lambda r: "∞" if r["gross_loss"] == 0 and r["gross_win"] > 0 else ("0.00" if r["gross_loss"] == 0 else f"{r['gross_win']/r['gross_loss']:.2f}"),
                 axis=1,
@@ -665,20 +715,11 @@ if enable_v2:
             k4.metric("Losing Weeks", loss_weeks)
 
             st.dataframe(
-                w_df[["week_label", "net_pnl", "return_%", "trades", "win_rate_%", "profit_factor", "max_dd", "avg_win", "avg_loss", "outcome"]].sort_values("week_label", ascending=False),
+                w_df[["week_label", "net_pnl", "return_base", "return_%", "trades", "win_rate_%", "profit_factor", "max_dd", "avg_win", "avg_loss", "outcome"]].sort_values("week_label", ascending=False),
                 use_container_width=True,
                 hide_index=True,
             )
 
-            pick_week = st.selectbox("Inspect ISO Week", options=sorted(w_df["week_label"].unique().tolist(), reverse=True))
-            wk_trades = v2_trades[v2_trades["week_label"] == pick_week]
-            st.dataframe(
-                wk_trades[[c for c in ["date_day", "weekday_name", "clean_symbol", "order_type", "lots", "profit"] if c in wk_trades.columns]],
-                use_container_width=True,
-                hide_index=True,
-            )
-
-    # --- 3. Monthly Performance ---
     with tab_monthly:
         st.subheader("Monthly Performance & Cross-Year Consistency")
         if monthly_v2_grp.empty:
@@ -686,191 +727,90 @@ if enable_v2:
         else:
             m2 = monthly_v2_grp.copy()
             m2["win_rate_%"] = (m2["wins"] / m2["trades"].clip(lower=1) * 100).round(1)
-            m2["return_%"] = (m2["net_pnl"] / starting_balance * 100).round(2)
             m2["profit_factor"] = m2.apply(
                 lambda r: "∞" if r["gross_loss"] == 0 and r["gross_win"] > 0 else ("0.00" if r["gross_loss"] == 0 else f"{r['gross_win']/r['gross_loss']:.2f}"),
                 axis=1,
             )
             m2["result"] = np.where(m2["net_pnl"] > 0, "WIN", np.where(m2["net_pnl"] < 0, "LOSS", "FLAT"))
-
-            cal_m = (
-                v2_trades.assign(month_num=v2_trades["dt_naive"].dt.month)
-                .groupby(["month_num", "year"], as_index=False)["profit"].sum()
-            )
-            cal_summary = (
-                cal_m.groupby("month_num", as_index=False)
-                .agg(years=("year", "nunique"), pos_years=("profit", lambda s: int((s > 0).sum())), avg_pnl=("profit", "mean"))
-            )
-            cal_summary["month_name"] = cal_summary["month_num"].apply(lambda m: calendar.month_name[int(m)])
-            cal_summary["consistency_%"] = (cal_summary["pos_years"] / cal_summary["years"].clip(lower=1) * 100).round(1)
-            cal_summary["eligible"] = cal_summary["years"] >= min_sample_years
-            cal_summary["classification_rationale"] = cal_summary.apply(
-                lambda r: (
-                    f"N/A (years={int(r['years'])} < min {min_sample_years})"
-                    if not r["eligible"]
-                    else f"{int(r['pos_years'])}/{int(r['years'])} yrs positive ({r['consistency_%']:.0f}%)"
-                ),
-                axis=1,
-            )
-
-            elig_m = cal_summary[cal_summary["eligible"]]
-            if not elig_m.empty:
-                bm = elig_m.sort_values("avg_pnl", ascending=False).iloc[0]
-                wm = elig_m.sort_values("avg_pnl", ascending=True).iloc[0]
-                c_b, c_w = st.columns(2)
-                c_b.success(f"**BEST MONTH (≥{min_sample_years} yrs):** {bm['month_name']} ({bm['pos_years']}/{bm['years']} yrs positive, avg {currency_label}{bm['avg_pnl']:,.2f})")
-                c_w.error(f"**WORST MONTH (≥{min_sample_years} yrs):** {wm['month_name']} ({wm['pos_years']}/{wm['years']} yrs positive, avg {currency_label}{wm['avg_pnl']:,.2f})")
-            else:
-                st.info(f"Insufficient multi-year history (< {min_sample_years} yrs) for Best/Worst month badges — N/A.")
-
-            st.dataframe(m2.sort_values("month", ascending=False), use_container_width=True, hide_index=True)
-            st.markdown("#### Cross-Year Calendar Month Consistency")
             st.dataframe(
-                cal_summary[["month_name", "years", "pos_years", "consistency_%", "avg_pnl", "classification_rationale"]],
+                m2[["month", "net_pnl", "return_base", "return_%", "trades", "win_rate_%", "profit_factor", "max_dd", "avg_win", "avg_loss", "result"]].sort_values("month", ascending=False),
                 use_container_width=True,
                 hide_index=True,
             )
 
-    # --- 4. Best & Weakest Pair Analysis ---
     with tab_pairs:
         st.subheader("Best & Weakest Pair Ranking (Sample-Gated)")
-        p_month = st.selectbox(
-            "Calendar Month",
-            options=list(range(1, 13)),
-            index=pd.Timestamp.utcnow().month - 1,
-            format_func=lambda m: calendar.month_name[m],
-            key="v2_pair_month",
-        )
-        pm_df = v2_trades[v2_trades["month_num"] == p_month]
-        if pm_df.empty:
-            st.info(f"No trades in {calendar.month_name[p_month]}.")
+        if v2_trades.empty:
+            st.info("No closed trades with valid `close_time` in selected filter.")
         else:
-            rows_p = []
-            for sym, g in pm_df.groupby("clean_symbol"):
-                cnt = int(len(g))
-                yrs = int(g["year"].nunique())
-                net = float(g["profit"].sum())
-                ret = (net / starting_balance * 100.0) if starting_balance > 0 else np.nan
-                wr = float(g["is_win"].mean() * 100.0)
-                pf = calc_profit_factor(g["profit"])
-                dd = calc_max_drawdown(g.sort_values("dt_naive")["profit"])
-                sufficient = cnt >= min_sample_trades
-                if not sufficient:
-                    status_txt = f"N/A (n={cnt} < {min_sample_trades})"
-                elif net > 0:
-                    status_txt = f"Strong (PF={pf}, {yrs} yr{'s' if yrs != 1 else ''})"
-                else:
-                    status_txt = f"Weak (PF={pf}, {yrs} yr{'s' if yrs != 1 else ''})"
-
-                rows_p.append({
-                    "symbol": sym,
-                    "net_pnl": round(net, 2),
-                    "avg_return_%": round(ret, 2) if sufficient else np.nan,
-                    "win_rate_%": round(wr, 1) if sufficient else np.nan,
-                    "profit_factor": pf if sufficient else "N/A",
-                    "trades": cnt,
-                    "max_closed_dd": round(dd, 2),
-                    "years_seen": yrs,
-                    "classification_rationale": status_txt,
-                })
-            p_tbl = pd.DataFrame(rows_p).sort_values("net_pnl", ascending=False)
-            ranked = p_tbl[p_tbl["trades"] >= min_sample_trades]
-            if not ranked.empty:
-                st.success(f"**Strongest ({calendar.month_name[p_month]}):** {ranked.iloc[0]['symbol']} ({currency_label}{ranked.iloc[0]['net_pnl']:,.2f}, n={ranked.iloc[0]['trades']})")
-                if len(ranked) > 1 and ranked.iloc[-1]["net_pnl"] < 0:
-                    st.error(f"**Weakest ({calendar.month_name[p_month]}):** {ranked.iloc[-1]['symbol']} ({currency_label}{ranked.iloc[-1]['net_pnl']:,.2f}, n={ranked.iloc[-1]['trades']})")
+            p_month = st.selectbox(
+                "Calendar Month",
+                options=list(range(1, 13)),
+                index=pd.Timestamp.utcnow().month - 1,
+                format_func=lambda m: calendar.month_name[m],
+                key="v2_pair_month",
+            )
+            pm_df = v2_trades[v2_trades["month_num"] == p_month]
+            if pm_df.empty:
+                st.info(f"No trades in {calendar.month_name[p_month]}.")
             else:
-                st.warning(f"No pair meets the minimum sample size of {min_sample_trades} trades in {calendar.month_name[p_month]} — N/A.")
-            st.dataframe(p_tbl, use_container_width=True, hide_index=True)
+                rows_p = []
+                for sym, g in pm_df.groupby("clean_symbol"):
+                    cnt = int(len(g))
+                    yrs = int(g["year"].nunique())
+                    net = float(g["profit"].sum())
+                    wr = float(g["is_win"].mean() * 100.0)
+                    pf = calc_profit_factor(g["profit"])
+                    dd = calc_max_drawdown(g.sort_values("dt_naive")["profit"])
+                    sufficient = cnt >= min_sample_trades
+                    status_txt = f"N/A (n={cnt} < {min_sample_trades})" if not sufficient else ("Strong" if net > 0 else "Weak")
+                    rows_p.append({
+                        "symbol": sym,
+                        "net_pnl": round(net, 2),
+                        "win_rate_%": round(wr, 1) if sufficient else np.nan,
+                        "profit_factor": pf if sufficient else "N/A",
+                        "trades": cnt,
+                        "max_closed_dd": round(dd, 2),
+                        "years_seen": yrs,
+                        "classification_rationale": f"{status_txt} (PF={pf}, {yrs} yr{'s' if yrs != 1 else ''})",
+                    })
+                st.dataframe(pd.DataFrame(rows_p).sort_values("net_pnl", ascending=False), use_container_width=True, hide_index=True)
 
-    # --- 5. Winning & Losing Patterns + Trend/Drift ---
     with tab_patterns:
         st.subheader("Recurring Losing Patterns & Performance Trend")
         if v2_trades.empty:
             st.info("No trades available.")
         else:
-            # First-half vs Second-half performance trend
             ordered_p = v2_trades.sort_values("dt_naive").reset_index(drop=True)
             if len(ordered_p) >= max(4, min_sample_trades * 2):
                 mid = len(ordered_p) // 2
-                first_half = ordered_p.iloc[:mid]
-                second_half = ordered_p.iloc[mid:]
-                fh_avg = float(first_half["profit"].mean())
-                sh_avg = float(second_half["profit"].mean())
-                if sh_avg > fh_avg:
-                    trend_lbl = "Improving"
-                elif sh_avg < fh_avg:
-                    trend_lbl = "Declining"
-                else:
-                    trend_lbl = "Flat"
-                st.info(
-                    f"**Over-Time Trend ({trend_lbl}):** First half avg/trade = {currency_label}{fh_avg:,.2f} (n={len(first_half)}) "
-                    f"→ Second half avg/trade = {currency_label}{sh_avg:,.2f} (n={len(second_half)})."
-                )
+                fh_avg = float(ordered_p.iloc[:mid]["profit"].mean())
+                sh_avg = float(ordered_p.iloc[mid:]["profit"].mean())
+                trend_lbl = "Improving" if sh_avg > fh_avg else ("Declining" if sh_avg < fh_avg else "Flat")
+                st.info(f"**Over-Time Trend ({trend_lbl}):** First half avg = {currency_label}{fh_avg:,.2f} → Second half avg = {currency_label}{sh_avg:,.2f}.")
             else:
-                st.info("**Over-Time Trend:** N/A (insufficient trades to split into two reliable halves).")
+                st.info("**Over-Time Trend:** N/A (insufficient trades).")
 
             losses_df = v2_trades[v2_trades["profit"] < 0].sort_values("profit")
             total_loss_abs = abs(float(losses_df["profit"].sum()))
             top5_loss_share = (abs(float(losses_df.head(5)["profit"].sum())) / total_loss_abs * 100.0) if total_loss_abs > 0 else np.nan
             if pd.notna(top5_loss_share):
-                loss_driver = "Tail-loss driven (few large losses)" if top5_loss_share >= 50.0 else "Distributed / frequent smaller losses"
-                st.info(f"**Loss Structure:** {loss_driver} — top 5 worst trades account for **{top5_loss_share:.1f}%** of total losses.")
-            else:
-                st.info("**Loss Structure:** N/A (no losing trades).")
+                st.info(f"**Loss Structure:** Top 5 worst trades account for **{top5_loss_share:.1f}%** of total losses.")
 
             sym_contrib = (
                 v2_trades.groupby("clean_symbol", as_index=False)
                 .agg(trades=("profit", "count"), net_pnl=("profit", "sum"), win_rate=("is_win", lambda s: round(float(s.mean() * 100), 1)))
                 .sort_values("net_pnl", ascending=False)
             )
-            st.markdown("#### Symbol Contribution to Overall P&L")
             st.dataframe(sym_contrib, use_container_width=True, hide_index=True)
 
-            st.markdown("#### Recurring Losing Weekdays (Mon–Fri Only)")
-            mf_loss_days = (
-                v2_trades[v2_trades["is_weekday_mf"]]
-                .groupby("weekday_name", as_index=False)
-                .agg(trades=("profit", "count"), loss_trades=("profit", lambda s: int((s < 0).sum())), net_pnl=("profit", "sum"))
-            )
-            st.dataframe(mf_loss_days.sort_values("net_pnl"), use_container_width=True, hide_index=True)
-
-    # --- 6. Behaviour & Concentration ---
     with tab_behavior:
         st.subheader("Trading Behaviour, Holding Time & Recovery")
         if v2_trades.empty:
             st.info("No trades available.")
         else:
-            wins_s = v2_trades[v2_trades["profit"] > 0]["profit"].sort_values(ascending=False)
-            losses_s = v2_trades[v2_trades["profit"] < 0]["profit"].sort_values(ascending=True)
-            tot_win = float(wins_s.sum())
-            tot_loss = abs(float(losses_s.sum()))
-
-            top5_win_pct = (float(wins_s.head(5).sum()) / tot_win * 100.0) if tot_win > 0 else np.nan
-            top10_win_pct = (float(wins_s.head(10).sum()) / tot_win * 100.0) if tot_win > 0 else np.nan
-            top5_loss_pct = (abs(float(losses_s.head(5).sum())) / tot_loss * 100.0) if tot_loss > 0 else np.nan
-            top10_loss_pct = (abs(float(losses_s.head(10).sum())) / tot_loss * 100.0) if tot_loss > 0 else np.nan
-
-            active_mf_days = max(1, int(v2_trades[v2_trades["is_weekday_mf"]]["date_day"].nunique()))
-            active_weeks = max(1, int(v2_trades["week_label"].nunique()))
-            trades_per_mf_day = len(v2_trades[v2_trades["is_weekday_mf"]]) / active_mf_days
-            trades_per_week = len(v2_trades) / active_weeks
-
-            b1, b2, b3, b4 = st.columns(4)
-            b1.metric("Top 5 Profit Share", f"{top5_win_pct:.1f}%" if pd.notna(top5_win_pct) else "N/A")
-            b2.metric("Top 10 Profit Share", f"{top10_win_pct:.1f}%" if pd.notna(top10_win_pct) else "N/A")
-            b3.metric("Top 5 Loss Share", f"{top5_loss_pct:.1f}%" if pd.notna(top5_loss_pct) else "N/A")
-            b4.metric("Top 10 Loss Share", f"{top10_loss_pct:.1f}%" if pd.notna(top10_loss_pct) else "N/A")
-
             rec_wks = calc_avg_recovery_weeks(weekly_grp.sort_values(["iso_year", "iso_week"])["net_pnl"]) if not weekly_grp.empty else np.nan
-            rec_txt = f"{rec_wks:.1f} weeks" if pd.notna(rec_wks) else "N/A"
-            st.write(
-                f"**Avg Trades / Mon–Fri Day:** {trades_per_mf_day:.2f} | "
-                f"**Avg Trades / ISO Week:** {trades_per_week:.2f} | "
-                f"**Avg Recovery After Losing Week:** {rec_txt}"
-            )
-            st.caption("Note: Statistical frequency/seasonality relationships do not prove causation.")
-
+            st.write(f"**Avg Recovery After Losing Week:** {f'{rec_wks:.1f} weeks' if pd.notna(rec_wks) else 'N/A'}")
             if {"open_time", "close_time"}.issubset(v2_clean.columns):
                 ot = pd.to_datetime(v2_clean["open_time"], errors="coerce", utc=True)
                 ct = pd.to_datetime(v2_clean["close_time"], errors="coerce", utc=True)
@@ -879,77 +819,56 @@ if enable_v2:
                 if valid_h.any():
                     win_hold = hold_hrs[valid_h & (v2_clean["profit"] > 0)].mean()
                     loss_hold = hold_hrs[valid_h & (v2_clean["profit"] < 0)].mean()
-                    w_txt = f"{win_hold:.1f}h" if pd.notna(win_hold) else "N/A"
-                    l_txt = f"{loss_hold:.1f}h" if pd.notna(loss_hold) else "N/A"
-                    st.write(f"**Avg Holding Time:** Winners = {w_txt} | Losers = {l_txt}")
+                    st.write(
+                        f"**Avg Holding Time:** Winners = {f'{win_hold:.1f}h' if pd.notna(win_hold) else 'N/A'} | "
+                        f"Losers = {f'{loss_hold:.1f}h' if pd.notna(loss_hold) else 'N/A'}"
+                    )
                 else:
                     st.write("**Avg Holding Time:** N/A")
-            else:
-                st.write("**Avg Holding Time:** N/A")
 
-            if not weekly_grp.empty:
-                wk_sorted = weekly_grp.sort_values(["iso_year", "iso_week"]).reset_index(drop=True)
-                roll_rows = []
-                for win_n in (4, 8, 12):
-                    if len(wk_sorted) >= win_n:
-                        sub_w = wk_sorted.tail(win_n)
-                        roll_rows.append({
-                            "window": f"Last {win_n} weeks",
-                            "net_pnl": round(float(sub_w["net_pnl"].sum()), 2),
-                            "trades": int(sub_w["trades"].sum()),
-                            "win_weeks": int((sub_w["net_pnl"] > 0).sum()),
-                        })
-                    else:
-                        roll_rows.append({"window": f"Last {win_n} weeks", "net_pnl": np.nan, "trades": 0, "win_weeks": 0})
-                st.dataframe(pd.DataFrame(roll_rows), use_container_width=True, hide_index=True)
-
-    # --- 7. Consistency Report ---
     with tab_consistency:
         st.subheader("Trading Consistency Report")
-        ordered_trades = v2_trades.sort_values("dt_naive")
-        avg_win_v2 = float(ordered_trades.loc[ordered_trades["profit"] > 0, "profit"].mean()) if (ordered_trades["profit"] > 0).any() else np.nan
-        avg_loss_v2 = float(ordered_trades.loc[ordered_trades["profit"] < 0, "profit"].mean()) if (ordered_trades["profit"] < 0).any() else np.nan
-        max_con_w = calc_consecutive_streak(ordered_trades["is_win"], True) if not ordered_trades.empty else 0
-        max_con_l = calc_consecutive_streak(ordered_trades["is_win"], False) if not ordered_trades.empty else 0
-        max_wk_dd = float(weekly_grp["max_dd"].min()) if not weekly_grp.empty else 0.0
-        max_mo_dd = float(monthly_v2_grp["max_dd"].min()) if not monthly_v2_grp.empty else 0.0
+        if v2_trades.empty:
+            st.info("No closed trades available.")
+        else:
+            ordered_trades = v2_trades.sort_values("dt_naive")
+            avg_win_v2 = float(ordered_trades.loc[ordered_trades["profit"] > 0, "profit"].mean()) if (ordered_trades["profit"] > 0).any() else np.nan
+            avg_loss_v2 = float(ordered_trades.loc[ordered_trades["profit"] < 0, "profit"].mean()) if (ordered_trades["profit"] < 0).any() else np.nan
+            rep_rows = [
+                {"metric": "Average Risk-to-Reward (Actual SL)", "value": "N/A (no initial SL/risk records)"},
+                {"metric": "Average Winning Trade", "value": f"{currency_label}{avg_win_v2:,.2f}" if pd.notna(avg_win_v2) else "N/A"},
+                {"metric": "Average Losing Trade", "value": f"{currency_label}{avg_loss_v2:,.2f}" if pd.notna(avg_loss_v2) else "N/A"},
+                {"metric": "Profit Factor", "value": calc_profit_factor(ordered_trades["profit"])},
+                {"metric": "Win Rate (%)", "value": f"{ordered_trades['is_win'].mean() * 100:.1f}%"},
+                {"metric": "Maximum Closed Drawdown", "value": f"{currency_label}{calc_max_drawdown(ordered_trades['profit']):,.2f}"},
+                {"metric": "Maximum Equity Drawdown", "value": "N/A (no tick/equity snapshots)"},
+                {"metric": "Consecutive Winning Trades", "value": str(calc_consecutive_streak(ordered_trades["is_win"], True))},
+                {"metric": "Consecutive Losing Trades", "value": str(calc_consecutive_streak(ordered_trades["is_win"], False))},
+                {"metric": "Partial-Close Lineage", "value": "VERIFIED" if lineage_available else "UNVERIFIED (no comment/lineage column)"},
+            ]
+            st.dataframe(pd.DataFrame(rep_rows), use_container_width=True, hide_index=True)
 
-        rep_rows = [
-            {"metric": "Average Risk-to-Reward (Actual SL)", "value": "N/A (no initial SL/risk records)"},
-            {"metric": "Average Winning Trade", "value": f"{currency_label}{avg_win_v2:,.2f}" if pd.notna(avg_win_v2) else "N/A"},
-            {"metric": "Average Losing Trade", "value": f"{currency_label}{avg_loss_v2:,.2f}" if pd.notna(avg_loss_v2) else "N/A"},
-            {"metric": "Profit Factor", "value": calc_profit_factor(ordered_trades["profit"])},
-            {"metric": "Win Rate (%)", "value": f"{ordered_trades['is_win'].mean() * 100:.1f}%" if not ordered_trades.empty else "N/A"},
-            {"metric": "Maximum Closed Drawdown", "value": f"{currency_label}{calc_max_drawdown(ordered_trades['profit']):,.2f}" if not ordered_trades.empty else "N/A"},
-            {"metric": "Maximum Equity Drawdown", "value": "N/A (no tick/equity snapshots)"},
-            {"metric": "Max Weekly Closed DD", "value": f"{currency_label}{max_wk_dd:,.2f}"},
-            {"metric": "Max Monthly Closed DD", "value": f"{currency_label}{max_mo_dd:,.2f}"},
-            {"metric": "Consecutive Winning Trades", "value": str(max_con_w)},
-            {"metric": "Consecutive Losing Trades", "value": str(max_con_l)},
-        ]
-        st.dataframe(pd.DataFrame(rep_rows), use_container_width=True, hide_index=True)
-
-    # --- 8. 12-Month Forecast ---
     with tab_forecast:
         st.subheader("12-Month Forecast (Actual vs. Seasonal vs. Projection)")
-        st.caption("Statistical summaries of available history — not guaranteed future returns.")
-        my_v2 = v2_trades.groupby(["year", "month_num"], as_index=False).agg(net_pnl=("profit", "sum"), trades=("profit", "count"))
-        start_p = pd.Timestamp.utcnow().tz_localize(None).to_period("M")
-        fc_v2 = []
-        for off in range(12):
-            p = start_p + off
-            sub = my_v2[my_v2["month_num"] == p.month]
-            yrs = int(sub["year"].nunique()) if not sub.empty else 0
-            hist_avg = float(sub["net_pnl"].mean()) if not sub.empty else np.nan
-            fc_v2.append({
-                "target_month": str(p),
-                "season": calendar.month_abbr[p.month],
-                "actual_historical_status": "Observed" if not my_v2[(my_v2["year"] == p.year) & (my_v2["month_num"] == p.month)].empty else "Future / None",
-                "seasonal_years": yrs,
-                "seasonal_avg_pnl": round(hist_avg, 2) if pd.notna(hist_avg) else np.nan,
-                "statistical_projection_note": "N/A (insufficient sample)" if yrs < min_sample_years else f"Indicative ({yrs}-yr sample)",
-            })
-        st.dataframe(pd.DataFrame(fc_v2), use_container_width=True, hide_index=True)
+        if v2_trades.empty:
+            st.info("No closed trades available.")
+        else:
+            my_v2 = v2_trades.groupby(["year", "month_num"], as_index=False).agg(net_pnl=("profit", "sum"), trades=("profit", "count"))
+            start_p = pd.Timestamp.utcnow().tz_localize(None).to_period("M")
+            fc_v2 = []
+            for off in range(12):
+                p = start_p + off
+                sub = my_v2[my_v2["month_num"] == p.month]
+                yrs = int(sub["year"].nunique()) if not sub.empty else 0
+                hist_avg = float(sub["net_pnl"].mean()) if not sub.empty else np.nan
+                fc_v2.append({
+                    "target_month": str(p),
+                    "season": calendar.month_abbr[p.month],
+                    "seasonal_years": yrs,
+                    "seasonal_avg_pnl": round(hist_avg, 2) if pd.notna(hist_avg) else np.nan,
+                    "statistical_projection_note": "N/A (insufficient sample)" if yrs < min_sample_years else f"Indicative ({yrs}-yr sample)",
+                })
+            st.dataframe(pd.DataFrame(fc_v2), use_container_width=True, hide_index=True)
 
 # =====================================================================
 # LEGACY DASHBOARD (PRESERVED IN COLLAPSIBLE EXPANDER)
@@ -961,11 +880,11 @@ with st.expander("🗂️ Legacy Dashboard (Original Views & Raw Trade Journal)"
     lc2.metric("This Month", f"{cur_pct:.2f}%", f"{currency_label}{cur_pnl:,.2f}")
     lc3.metric("Win Rate", f"{scoped_df['is_win'].mean() * 100:.1f}%", f"{len(scoped_df)} trades")
     lc4.metric("Profit Factor", calc_profit_factor(scoped_df["profit"]))
-    lc5.metric("Max Closed DD", f"{currency_label}{calc_max_drawdown(scoped_df.sort_values('dt')['profit']):,.2f}")
+    lc5.metric("Max Closed DD", f"{currency_label}{calc_max_drawdown(scoped_df.sort_values('dt_audit_naive')['profit']):,.2f}")
 
     st.subheader(f"🏦 Accounts Breakdown (Up to {MAX_ACCOUNTS})")
     account_summary = (
-        df.sort_values("dt", ascending=False)
+        df.sort_values("dt_audit_naive", ascending=False)
         .groupby("account_tag", as_index=False)
         .agg(
             trades=("profit", "count"),
@@ -974,29 +893,21 @@ with st.expander("🗂️ Legacy Dashboard (Original Views & Raw Trade Journal)"
             latest_balance=("balance", "first"),
             latest_equity=("equity", "first"),
             currency=("currency", "first"),
-            last_trade=("dt", "first"),
+            last_trade=("dt_audit_naive", "first"),
         )
     )
     account_summary["win_rate_%"] = (account_summary["wins"] / account_summary["trades"].clip(lower=1) * 100).round(1)
     account_summary["net_pnl"] = account_summary["net_pnl"].round(2)
     account_summary = account_summary.sort_values("net_pnl", ascending=False).head(MAX_ACCOUNTS)
-    st.dataframe(
-        account_summary[
-            ["account_tag", "trades", "win_rate_%", "net_pnl", "latest_balance", "latest_equity", "currency", "last_trade"]
-        ],
-        use_container_width=True,
-        hide_index=True,
-    )
+    st.dataframe(account_summary, use_container_width=True, hide_index=True)
 
     st.subheader("📅 Monthly History (Legacy)")
     metric_mode = st.radio("Chart Metric", ["Return (%)", f"Net P&L ({curr_text})"], horizontal=True)
     y_col = "return_pct" if metric_mode == "Return (%)" else "net_pnl"
     y_title = "Return (%)" if metric_mode == "Return (%)" else f"Net P&L ({curr_text})"
-
     y_min = min(0.0, float(monthly_legacy[y_col].min())) if not monthly_legacy.empty else 0.0
     y_max = max(0.0, float(monthly_legacy[y_col].max())) if not monthly_legacy.empty else 0.0
     pad = max(1.0, (y_max - y_min) * 0.15)
-
     chart = (
         alt.Chart(monthly_legacy)
         .mark_bar()
